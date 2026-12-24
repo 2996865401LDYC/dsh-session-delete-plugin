@@ -26,7 +26,7 @@
 ## 安装
 
 ```bash
-git clone https://github.com/Alpha_DZ/dsh-session-delete-plugin.git
+git clone https://github.com/2996865401LDYC/dsh-session-delete-plugin.git
 ```
 
 然后在 DSH 插件管理器中从本地目录安装该文件夹并启用（或把目录复制/链接到 profile 的 `node_modules/@local/dsh-session-delete`，并在 cordis patch 的 include 列表中加入本仓库 `cordis.patch.yml` 所示的条目）。安装后即时生效，无需重启。

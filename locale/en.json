@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session Delete",
+    "description": "Provides the session_delete tool and a Web session context-menu action to permanently delete stored sessions (log directory and projection cache) from the local JSONL store; live sessions are refused."
+  }
+}

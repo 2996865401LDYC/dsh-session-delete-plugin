@@ -11,9 +11,12 @@
  *
  * Behavior contract:
  * - JSONL persistence backend only.
- * - Refuses sessions that are live in this process (the calling session,
- *   subagents, resumed sessions): `ctx.get('sessions').get(id)` must not
- *   resolve.
+ * - A session that is live in this process (the calling session, subagents,
+ *   resumed sessions) is stopped in place first: it is archived with
+ *   `stopActivity`, whose `workspace/session-stop` dispatch cancels the
+ *   running turn and disposes the Agent; the delete proceeds once the session
+ *   has left the process store. The deletion core still refuses when the
+ *   stop-and-archive path fails.
  * - Locates the session dir via `sessionPersistence.stat(id).location` when
  *   available, else by scanning every project directory for
  *   `<project>/<encodeSegment(id)>`; an id with artifacts in several project
@@ -122,15 +125,17 @@ async function removePath(target, recursive) {
 }
 
 function summaryText(value) {
-  return [
-    `Deleted session ${value.sessionId}.`,
+  const parts = []
+  if (value.archivedSession === true) parts.push(`Stopped and archived the live session ${value.sessionId} first.`)
+  parts.push(
     value.sessionDirRemoved
       ? `Removed session directory "${value.sessionDir}".`
       : `Session directory "${value.sessionDir}" was already absent.`,
     value.projcacheRemoved
       ? `Removed projection cache file "${value.projcacheFile}".`
       : `Projection cache file "${value.projcacheFile}" was already absent.`,
-  ].join(' ')
+  )
+  return parts.join(' ')
 }
 
 /** Read one request body with a small size cap; rejects oversized bodies. */
@@ -220,6 +225,8 @@ function sameOriginRequest(req) {
 
 /** Shared delete operation behind the tool and the HTTP bridge. */
 async function deleteStoredSession(ctx, config, sessionId) {
+  let archived = false
+  let archivedSession = false
   if (typeof sessionId !== 'string'
     || sessionId.length === 0
     || sessionId === '.'
@@ -228,8 +235,19 @@ async function deleteStoredSession(ctx, config, sessionId) {
     throw new Error('session_delete: "sessionId" must be a plain session id (letters, digits, ".", "_", "-")')
   }
   // Live guard: covers the calling session, subagents, and resumed sessions.
-  if (ctx.get('sessions')?.get(sessionId) !== undefined) {
-    throw new Error(`session_delete: session "${sessionId}" is live in this process; stop it before deleting`)
+  const liveSession = ctx.get('sessions')?.get(sessionId)
+  if (liveSession !== undefined) {
+    // A live session is stopped and archived in place first: archiving
+    // dispatches `workspace/session-stop`, whose built-in provider cancels the
+    // session's turn and disposes its Agent; once the Agent leaves the store
+    // the delete can proceed without restarting the Host.
+    const stopOutcome = await stopLiveSessionForDelete(ctx, sessionId, liveSession)
+    if (stopOutcome.stopped !== true) {
+      throw new Error(`session_delete: session "${sessionId}" is live in this process and could not be `
+        + `stopped automatically (${stopOutcome.reason ?? 'unknown reason'}); stop it before deleting`)
+    }
+    archived = stopOutcome.archived === true
+    archivedSession = true
   }
   const root = configRoot(config, 'root', 'sessions', 'sessions root')
   const storages = configRoot(config, 'storagesRoot', 'storages', 'storages root')
@@ -266,7 +284,35 @@ async function deleteStoredSession(ctx, config, sessionId) {
   const sessionDirRemoved = await removePath(sessionDir, true)
   const projcacheFile = join(storages, 'session_projcache', 'sessions', `${sessionId}.json`)
   const projcacheRemoved = await removePath(projcacheFile, false)
-  return { sessionId, sessionDir, sessionDirRemoved, projcacheFile, projcacheRemoved }
+  return { sessionId, archived, archivedSession, sessionDir, sessionDirRemoved, projcacheFile, projcacheRemoved }
+}
+
+/**
+ * Stop one live session in place so its delete can proceed: archive it with
+ * `stopActivity` (the registry dispatches `workspace/session-stop`, whose
+ * agent provider cancels the running turn and the Agent teardown removes the
+ * session from the store), then wait until the store no longer holds it.
+ * @returns `{ stopped: true, archived }` on success, `{ stopped: false, reason }` otherwise.
+ */
+async function stopLiveSessionForDelete(ctx, sessionId, liveSession) {
+  const registry = ctx.get('workspaceRegistry')
+  const archived = registry?.archivedSessionIds ?? []
+  if (!archived.includes(sessionId)) {
+    try {
+      await registry.archiveSession(sessionId, { stopActivity: true })
+    } catch (error) {
+      return { stopped: false, reason: `archive with stop failed: ${error instanceof Error ? error.message : String(error)}` }
+    }
+  }
+  // Agent disposal is asynchronous (stop awaits the loop's exit); poll the
+  // store briefly before giving up so the delete rarely needs a second call.
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    if (ctx.get('sessions')?.get(sessionId) === undefined) return { stopped: true, archived: true }
+    await new Promise((resolve) => { setTimeout(resolve, 100) })
+  }
+  if (ctx.get('sessions')?.get(sessionId) === undefined) return { stopped: true, archived: true }
+  return { stopped: false, reason: 'the session stayed live after stop-and-archive' }
 }
 
 /** Mount the authenticated HTTP bridge the browser half calls. */
@@ -308,7 +354,9 @@ function registerSessionDeleteTool(ctx, config) {
     description: 'Permanently delete one stored session from the local JSONL session store: '
       + 'removes its artifact directory under the sessions root and its projection-cache record. '
       + 'The session cannot be recovered or resumed afterwards. '
-      + 'Refuses sessions that are live in this process; supports the JSONL persistence backend only.',
+      + 'A session that is live in this process is stopped and archived first '
+      + '(its running turn is cancelled, then the Agent is disposed), so no Host restart is needed. '
+      + 'Supports the JSONL persistence backend only.',
     parameters: {
       type: 'object',
       properties: {
@@ -324,12 +372,14 @@ function registerSessionDeleteTool(ctx, config) {
         type: 'object',
         properties: {
           sessionId: { type: 'string' },
+          archived: { type: 'boolean' },
+          archivedSession: { type: 'boolean' },
           sessionDir: { type: 'string' },
           sessionDirRemoved: { type: 'boolean' },
           projcacheFile: { type: 'string' },
           projcacheRemoved: { type: 'boolean' },
         },
-        required: ['sessionId', 'sessionDir', 'sessionDirRemoved', 'projcacheFile', 'projcacheRemoved'],
+        required: ['sessionId', 'archived', 'archivedSession', 'sessionDir', 'sessionDirRemoved', 'projcacheFile', 'projcacheRemoved'],
       },
       render: (_args, value) => [{ type: 'text', text: summaryText(value) }],
     },

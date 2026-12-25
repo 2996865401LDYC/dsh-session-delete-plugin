@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
         'confirm.title': '删除会话',
         'confirm.body': '将永久删除该会话及其全部历史记录，无法恢复。确定删除？',
         'delete.done': '已删除会话',
-        'delete.live': '会话正在进行中，无法删除',
+        'delete.live': '会话正在进行中且无法自动停止',
         'delete.failed': '删除失败',
       },
       en: {
@@ -29,7 +29,7 @@ window.__ModuleLoader__.load({
         'confirm.title': 'Delete session',
         'confirm.body': 'This permanently deletes the session and its entire history. It cannot be undone. Delete it?',
         'delete.done': 'Session deleted',
-        'delete.live': 'Session is live and cannot be deleted',
+        'delete.live': 'Session is live and could not be stopped automatically',
         'delete.failed': 'Delete failed',
       },
     }
